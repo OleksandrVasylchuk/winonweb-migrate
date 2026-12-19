@@ -13,7 +13,8 @@ defined('ABSPATH') || exit;
 abstract class Job {
   const CHUNK = 1048576;
   const OPEN_TRIES = 10;
-  const OPEN_WAIT = 250000; // microseconds
+  const OPEN_WAIT_FIRST = 10000; // microseconds, doubled after each failed try ...
+  const OPEN_WAIT_MAX = 500000; // ... up to this: about 1.6 s in all
 
   public $id;
   public $state;
@@ -302,19 +303,30 @@ abstract class Job {
   public static function open_at(string $path, int $pos) {
     // Some hosts' file scanners refuse a brand-new file for a moment ("Permission
     // denied" on the first try, fine right after): retry briefly before giving up.
-    for ($try = 0; $try < self::OPEN_TRIES; $try++) {
-      error_clear_last();
-      $fh = @fopen($path, 'cb');
+    // The first retry comes at once and the pauses start small, because on such a
+    // host every one of thousands of unpacked files pays for them.
+    // A fresh start ('wb' empties the file) needs no truncate and seek.
+    $mode = $pos === 0 ? 'wb' : 'cb';
+    $wait = 0;
 
-      if ($fh) {
+    for ($try = 1; $try <= self::OPEN_TRIES; $try++) {
+      error_clear_last();
+      $fh = @fopen($path, $mode);
+
+      if ($fh || $try === self::OPEN_TRIES) {
         break;
       }
 
-      usleep(self::OPEN_WAIT);
+      $wait && usleep($wait);
+      $wait = $wait ? min($wait * 2, self::OPEN_WAIT_MAX) : self::OPEN_WAIT_FIRST;
     }
 
     if (!$fh) {
       throw new \RuntimeException(esc_html(sprintf(/* translators: %s: file path */ __('Could not write %s', 'winonweb-migrate'), $path) . self::reason()));
+    }
+
+    if ($pos === 0) {
+      return $fh;
     }
 
     error_clear_last();

@@ -4,7 +4,7 @@ Tags: migration, backup, migrate, clone, restore
 Requires at least: 5.8
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.0.1
+Stable tag: 1.0.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -75,6 +75,12 @@ No. Archives stay on your server unless you download them. The plugin does not c
 5. Tools: find and replace leftover links after a migration.
 
 == Changelog ==
+
+= 1.0.2 =
+* Much faster imports on hosts that scan every new file: a briefly locked file is retried at once and then after 10, 20, 40 ms... instead of 250 ms every time.
+* Much faster re-imports: a file that is already identical on the server (compared byte for byte) is not unpacked and moved again. On by default; "Skip files that are already identical on this site" in the import options, `--all-files` in WP-CLI to write everything.
+* A changes-only backup no longer unpacks the full backup's copy of a file it replaces.
+* A full disk while unpacking stops the import with a clear error instead of leaving cut-off files.
 
 = 1.0.1 =
 * Hosts whose file scanner briefly locks brand-new files no longer fail with "Could not write": the file is retried for a few seconds, and the error now says why PHP refused it.

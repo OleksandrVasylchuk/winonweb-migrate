@@ -21,6 +21,7 @@ final class Import_Job extends Job {
     'import_db' => true,
     'import_files' => true,
     'keep_dropins' => true,
+    'skip_unchanged' => true,
     'auto_undo' => true,
     'replace' => [],
   ];
@@ -31,6 +32,8 @@ final class Import_Job extends Job {
       'import_db' => !empty($in['import_db']),
       'import_files' => !empty($in['import_files']),
       'keep_dropins' => !empty($in['keep_dropins']),
+      // On unless asked otherwise: callers that predate the option leave it out.
+      'skip_unchanged' => !array_key_exists('skip_unchanged', $in) || !empty($in['skip_unchanged']),
       'auto_undo' => !empty($in['auto_undo']),
       'replace' => Export_Job::sanitize_pairs($in['replace'] ?? []),
     ];
@@ -63,6 +66,10 @@ final class Import_Job extends Job {
 
   private function stage(): string {
     return $this->dir() . '/stage';
+  }
+
+  private function later_list(): string {
+    return $this->dir() . '/later.txt';
   }
 
   /*
@@ -371,6 +378,7 @@ final class Import_Job extends Job {
       'db' => [],
       'move_pos' => 0,
       'staged_n' => 0,
+      'unchanged' => 0,
       'moved' => 0,
       'failed' => 0,
       'swapped' => false,
@@ -383,6 +391,12 @@ final class Import_Job extends Job {
     Storage::rrmdir($this->stage());
     wp_mkdir_p($this->stage());
     @unlink($this->dir() . '/staged.txt');
+    @unlink($this->later_list());
+
+    // Kept in a file of its own: the job state is rewritten on every tick.
+    if (count($archives) > 1 && $this->opt('import_files')) {
+      file_put_contents($this->later_list(), implode("\0", self::files_of($path)));
+    }
 
     $this->log(sprintf(/* translators: 1: archive file name, 2: address of the source site */ __('Importing %1$s from %2$s', 'winonweb-migrate'), $info['file'], $manifest['site']['home']));
 
@@ -400,6 +414,14 @@ final class Import_Job extends Job {
     $reader = new Archive_Reader($archive);
     $staged = fopen($this->dir() . '/staged.txt', 'ab');
     $done = false;
+    $roots = Scanner::roots();
+    $last = count($d['archives']) - 1;
+    $skip_unchanged = $this->opt('skip_unchanged', true);
+    $later = null;
+
+    if (!is_dir($this->stage())) {
+      wp_mkdir_p($this->stage());
+    }
 
     while (microtime(true) < $deadline) {
       if (!$d['entry']) {
@@ -408,7 +430,7 @@ final class Import_Job extends Job {
 
         if (!$entry) {
           // Next archive of the chain (full backup first, then the changes).
-          if ($d['ai'] < count($d['archives']) - 1) {
+          if ($d['ai'] < $last) {
             $d['done_bytes'] += $reader->size();
             $d['ai']++;
             $d['extract_pos'] = 0;
@@ -420,7 +442,16 @@ final class Import_Job extends Job {
           break;
         }
 
-        $target = $this->destination($entry['name'], $d['ai'] === count($d['archives']) - 1);
+        $target = $this->destination($entry['name'], $d['ai'] === $last);
+
+        if ($target && $target['rel'] !== null && $d['ai'] < $last) {
+          // The changes-only archive further down the chain brings its own copy.
+          $later = $later ?? $this->later();
+
+          if (isset($later[$target['rel']])) {
+            $target = null;
+          }
+        }
 
         if (!$target) {
           $d['extract_pos'] = $entry['pos'] + $entry['size'];
@@ -428,17 +459,41 @@ final class Import_Job extends Job {
         }
 
         if ($target['rel'] !== null) {
-          $d['staged_n']++;
-          $target['path'] = $this->stage() . '/' . $d['staged_n'];
+          // A file of the same size is already there: compare it first. Writing an
+          // identical file again only costs time (and a virus scan on some hosts).
+          $target['compare'] = $skip_unchanged && self::has_size(Scanner::abs($target['rel'], $roots), $entry['size']);
+
+          if (!$target['compare']) {
+            $d['staged_n']++;
+            $target['path'] = $this->stage() . '/' . $d['staged_n'];
+          }
         }
 
-        $d['entry'] = $entry + $target + ['written' => 0];
+        $d['entry'] = $entry + $target + ['written' => 0, 'checked' => 0];
       }
 
       $entry = $d['entry'];
 
-      if (!is_dir($this->stage())) {
-        wp_mkdir_p($this->stage());
+      if (!empty($entry['compare'])) {
+        $same = self::identical($reader, $entry, Scanner::abs($entry['rel'], $roots), $deadline);
+
+        if ($same === null) {
+          // Out of time in the middle of a big file: the next tick goes on from 'checked'.
+          $d['entry'] = $entry;
+          break;
+        }
+
+        if ($same) {
+          $d['unchanged'] = ($d['unchanged'] ?? 0) + 1;
+          $d['extract_pos'] = $entry['pos'] + $entry['size'];
+          $d['entry'] = null;
+          continue;
+        }
+
+        $d['staged_n']++;
+        $entry['compare'] = false;
+        $entry['path'] = $this->stage() . '/' . $d['staged_n'];
+        $d['entry'] = $entry;
       }
 
       $out = self::open_at($entry['path'], $entry['written']);
@@ -451,7 +506,12 @@ final class Import_Job extends Job {
           throw new \RuntimeException(esc_html(__('The archive is truncated.', 'winonweb-migrate')));
         }
 
-        fwrite($out, $buffer);
+        error_clear_last();
+
+        if (fwrite($out, $buffer) !== strlen($buffer)) {
+          throw new \RuntimeException(esc_html(sprintf(/* translators: %s: file path */ __('Could not write %s', 'winonweb-migrate'), $entry['rel'] ?? basename($entry['path'])) . self::reason()));
+        }
+
         $entry['written'] += strlen($buffer);
 
         if (microtime(true) > $deadline) {
@@ -479,9 +539,92 @@ final class Import_Job extends Job {
 
     $unpacked = $d['done_bytes'] + $d['extract_pos'];
     $this->stat('unpacked', size_format($unpacked, 1) . ' / ' . size_format($d['archive_size'], 1));
+
+    if (!empty($d['unchanged'])) {
+      $this->stat('unchanged', number_format_i18n($d['unchanged']));
+    }
+
+    if ($done && !empty($d['unchanged'])) {
+      $this->log(sprintf(/* translators: %s: number of files */ __('%s files are already identical on this server and were left as they are', 'winonweb-migrate'), number_format_i18n($d['unchanged'])));
+    }
+
     $this->progress('extract', $d['archive_size'] ? $unpacked / $d['archive_size'] : 1, $d['entry'] ? sprintf(/* translators: %s: file path */ __('Unpacking %s', 'winonweb-migrate'), $d['entry']['name']) : '');
 
     return $done;
+  }
+
+  private static function has_size(string $path, int $size): bool {
+    return is_file($path) && filesize($path) === $size;
+  }
+
+  /**
+   * Is the file on this server byte for byte the archive entry? Null when the time
+   * ran out first; $entry['checked'] then says where to go on.
+   */
+  private static function identical(Archive_Reader $reader, array &$entry, string $path, float $deadline): ?bool {
+    $fh = @fopen($path, 'rb');
+
+    if (!$fh) {
+      return false;
+    }
+
+    $checked = (int) ($entry['checked'] ?? 0);
+    $same = true;
+    fseek($fh, $checked);
+    $reader->seek($entry['pos'] + $checked);
+
+    while ($checked < $entry['size']) {
+      $length = min(self::CHUNK, $entry['size'] - $checked);
+
+      if ($reader->read($length) !== fread($fh, $length)) {
+        $same = false;
+        break;
+      }
+
+      $checked += $length;
+
+      if ($checked < $entry['size'] && microtime(true) > $deadline) {
+        $same = null;
+        break;
+      }
+    }
+
+    fclose($fh);
+    $entry['checked'] = $checked;
+
+    return $same;
+  }
+
+  /**
+   * wp-content files of an archive, as canonical relative paths.
+   */
+  private static function files_of(string $archive): array {
+    $files = [];
+    $reader = new Archive_Reader($archive);
+
+    while ($entry = $reader->next()) {
+      if (strpos($entry['name'], 'wp-content/') === 0) {
+        $rel = self::safe_relative(substr($entry['name'], 11));
+
+        if ($rel !== null) {
+          $files[] = $rel;
+        }
+      }
+
+      $reader->seek($entry['pos'] + $entry['size']);
+    }
+
+    return $files;
+  }
+
+  /**
+   * Files the changes-only archive of a chain brings itself (rel => index): the
+   * full backup's copies of them are not unpacked.
+   */
+  private function later(): array {
+    $list = (string) @file_get_contents($this->later_list());
+
+    return $list === '' ? [] : array_flip(explode("\0", $list));
   }
 
   private function destination(string $name, bool $last = true): ?array {
@@ -650,6 +793,8 @@ final class Import_Job extends Job {
     $size = (int) filesize($list);
     fseek($fh, $d['move_pos']);
     $done = false;
+    $roots = Scanner::roots();
+    $dirs = [];
 
     while (microtime(true) < $deadline) {
       $line = fgets($fh);
@@ -668,7 +813,7 @@ final class Import_Job extends Job {
 
       [$number, $rel] = $parts;
       $from = $this->stage() . '/' . $number;
-      $to = Scanner::abs($rel);
+      $to = Scanner::abs($rel, $roots);
 
       if (!is_file($from)) {
         continue;
@@ -680,8 +825,11 @@ final class Import_Job extends Job {
         continue;
       }
 
-      if (!is_dir(dirname($to))) {
-        wp_mkdir_p(dirname($to));
+      $dir = dirname($to);
+
+      if (!isset($dirs[$dir])) {
+        is_dir($dir) || wp_mkdir_p($dir);
+        $dirs[$dir] = true;
       }
 
       if (file_exists($to)) {
@@ -690,6 +838,8 @@ final class Import_Job extends Job {
 
       if (!@rename($from, $to)) {
         if (@copy($from, $to)) {
+          // copy() stamps the current time; keep the one from the archive.
+          @touch($to, (int) filemtime($from));
           @unlink($from);
         } else {
           $this->log(sprintf(/* translators: %s: file path */ __('Could not write %s', 'winonweb-migrate'), $rel));
@@ -807,5 +957,6 @@ final class Import_Job extends Job {
     Storage::rrmdir($this->stage());
     @unlink($this->dir() . '/database.jsonl');
     @unlink($this->dir() . '/staged.txt');
+    @unlink($this->later_list());
   }
 }

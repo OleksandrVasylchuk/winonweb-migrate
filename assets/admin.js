@@ -861,6 +861,7 @@
           : `<div class="wowm-options">
               ${toggle('import_db', t.importDb, hasDb, !hasDb)}
               ${toggle('import_files', t.importFiles, hasFiles, !hasFiles)}
+              ${toggle('skip_unchanged', t.skipUnchanged, hasFiles, !hasFiles)}
               ${toggle('keep_dropins', t.keepDropins, true)}
               ${toggle('auto_undo', t.autoUndo, hasDb, !hasDb)}
               ${toggle('pre_backup', sprintf(t.preBackup, Object.entries(info.components).filter(([, on]) => on).map(([key]) => t.components[key] || key).join(', ')), true)}

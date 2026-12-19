@@ -78,6 +78,9 @@ final class Cli {
    * [--replace-dropins]
    * : Overwrite this host's object-cache.php / advanced-cache.php / db.php.
    *
+   * [--all-files]
+   * : Write every file, also those that are already identical on this server.
+   *
    * [--yes]
    * : Do not ask for confirmation.
    */
@@ -132,6 +135,7 @@ final class Cli {
         'import_db' => empty($assoc['skip-db']),
         'import_files' => empty($assoc['skip-files']),
         'keep_dropins' => empty($assoc['replace-dropins']),
+        'skip_unchanged' => empty($assoc['all-files']),
       ]),
     );
 

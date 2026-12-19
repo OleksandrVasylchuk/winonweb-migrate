@@ -100,10 +100,10 @@ final class Scanner {
   /**
    * Absolute path of a canonical list / archive path on this server.
    */
-  public static function abs(string $rel): string {
+  public static function abs(string $rel, ?array $roots = null): string {
     $slash = strpos($rel, '/');
     $first = $slash === false ? $rel : substr($rel, 0, $slash);
-    $roots = self::roots();
+    $roots = $roots ?? self::roots();
 
     if (isset($roots[$first])) {
       return $roots[$first] . ($slash === false ? '' : substr($rel, $slash));
